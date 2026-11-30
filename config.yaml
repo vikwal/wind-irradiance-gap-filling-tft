@@ -1,0 +1,357 @@
+# Konfiguration des Imputationsmodells fuer DWD-Solarmessungen aus ERA5.
+# Erlaeuterungen: docs/ — insbesondere docs/daten.md und docs/modell.md.
+
+paths:
+  # Quellen (lesend)
+  obs_solar:        ${SOLAR_DATEN_WURZEL}/synthetic/raw/solar          # 10 min, 204 Stationen
+  era5_solar:       ${SOLAR_DATEN_WURZEL}/synthetic/era5_solar_cache   # 1 h, 202, bilinear
+  era5_met:         ${SOLAR_DATEN_WURZEL}/synthetic/era5_met_cache     # 1 h, 203, nearest grid point
+  cams:             ${SOLAR_DATEN_WURZEL}/synthetic/cams_rad_cache/15min  # 15 min, Punktdienst an der Station
+  # CAMS-Ringpunkte um die Station (docs/cams_ring.md). Versuchsbestand,
+  # bewusst NICHT in public.cams_radiation - die Tabelle hat station_id als
+  # Schluessel und ist nicht der Ort fuer Pseudopunkte.
+  cams_ring:        ${SOLAR_DATEN_WURZEL}/synthetic/cams_rad_cache/ring15min
+  # Liegt beim Ringbestand, nicht mehr im CAMS-Repo: die Solar-HPO laeuft
+  # auch auf WS, und dort gibt es ~/Work/NWP/CAMS nicht. Am 2026-08-31 sind
+  # daran alle vier WS-Worker sofort gescheitert (FileNotFoundError). Der
+  # Index der 832 Ringparquets gehoert ohnehin neben die Parquets.
+  # Quelle bleibt ~/Work/NWP/CAMS/data/ringpunkte_alle.csv (md5 13d0415b).
+  cams_ring_punkte: ${SOLAR_DATEN_WURZEL}/synthetic/cams_rad_cache/ringpunkte_alle.csv
+  topo_features:    ${SOLAR_HOME}/Work/synthetic_re_data_generation/data/round2_gate5/topo_features.csv
+  stations_list:    ${SOLAR_HOME}/Work/NWP/DWD/data/stations_list.csv
+  db_config:        /mnt/nas/era5/config_era5.yaml                  # write.db_conf
+
+  # Zwischenstaende (schreibend) - gross, deshalb nicht im Projektverzeichnis
+  # 30min-Verzeichnis MIT CAMS-Spalten (docs/auftrag_runde3.md A1) - passend
+  # zu resolution: 30min unten. Das stuendliche 93-Stationen-Verzeichnis OHNE
+  # CAMS (${SOLAR_DATEN_WURZEL}/synthetic/solar_bc/processed) bleibt unter
+  # diesem Namen als historischer Stand liegen (Randbedingung: unberuehrt),
+  # ist aber nicht mehr der Produktivpfad - fuer den 1h-Regressionstest dient
+  # config_1h_test_cams.yaml.
+  processed:        ${SOLAR_DATEN_WURZEL}/synthetic/solar_bc/processed_30min
+  norm_stats:       ${SOLAR_REPO}/data/norm_stats.json
+  static_features:  ${SOLAR_REPO}/data/static_features.csv
+  static_scaler:    ${SOLAR_REPO}/data/static_scaler.json
+  station_index:    ${SOLAR_REPO}/data/station_index.json
+  clc_index:        ${SOLAR_REPO}/data/clc_index.json
+  folds:            ${SOLAR_REPO}/data/folds.csv
+  checkpoints:      ${SOLAR_REPO}/checkpoints
+  results:          ${SOLAR_REPO}/results
+
+# Zielraster des Modells. 30min seit 2026-08-18 (docs/aufloesung_30min.md):
+# kleinstes gemeinsames Vielfaches von Messung (10 min) und CAMS (15 min),
+# also das feinste Raster, auf dem keine Messquelle interpoliert werden muss.
+# 1h reproduziert den Stand davor und dient als Regressionstest.
+resolution: 30min
+
+period:
+  # Kein Trainings-/Evaluationssplit: Imputation, kein Forecasting.
+  # Gemischt wird ueber (Station, Tag)-Zellen, siehe cv unten.
+  start: '2023-07-24'
+  # 2026-07-31, sobald request_era5_met.py den Juli 2026 nachgeladen hat.
+  # Bis dahin begrenzt public.era5_wind auf 2026-06-30.
+  # KALENDERTAG ohne Uhrzeit. solar_bc/config.py::load_config addiert selbst
+  # 23 h, das Stundenraster reicht also bis 2026-07-31 23:00 (26496 Stunden).
+  # Nicht "2026-07-31 23:00" schreiben - dann werden die 23 h doppelt gezaehlt
+  # und der Index laeuft bis 2026-08-01 22:00, wo es keine ERA5-Daten mehr
+  # gibt. Wer das nachrechnen will, muss load_config() benutzen und nicht
+  # yaml.safe_load, sonst prueft er am echten Codepfad vorbei.
+  end:   '2026-07-31'
+
+stations:
+  # Nur Stationen mit eigenen Messwerten. Die 111 messwertlosen sind kein Ziel.
+  require_observations: true
+  # Alle 5 Stationen unter 50 % Abdeckung bleiben drin (Entscheidung 2026-08-12,
+  # docs/offene_punkte.md Abschnitt 2). min_coverage: null = kein Ausschluss.
+  min_coverage: null
+  # Nach WP1 zu fuellen: Stationen mit Sensorverdacht (DHI-R2 < 0).
+  exclude: []
+  # Metriken zusaetzlich nach Abdeckung aufschluesseln (Auflage zu Punkt 2).
+  coverage_bins: [0.0, 0.5, 0.9, 1.01]
+
+observations:
+  # J/cm2 je 10 min -> W/m2. Empirisch verifiziert, docs/daten.md Abschnitt 2.
+  unit_factor: 16.666666666666668     # 10000 / 600
+  # Zeitstempel ist Intervallende. label='left' kostet 7 Prozentpunkte R2.
+  resample_label: right
+  resample_closed: right
+
+target:
+  # Beides HPO-Kategorien, hier stehen die Defaults.
+  # absolute = ghi_obs direkt, ohne Skip-Verbindung auf ERA5 (Gegenprobe zur
+  # Frage, ob die Reparametrisierung ueberhaupt etwas bringt).
+  ghi_form: clearsky_index            # clearsky_index | scaling_factor | residual | absolute
+  dhi_form: k_d                       # k_d | direct
+  # Tagmaske: robuster als toa > 0, schliesst die Randstunden mit
+  # verschwindendem Nenner mit aus. Gilt fuer Loss UND Metriken.
+  day_mask_ghi_clear_min: 10.0        # W/m2
+  # Guard fuer scaling_factor (Analogon zur Calm-Regel im Windpaper).
+  min_era5_ghi: 10.0                  # W/m2
+  factor_clip: [0.0, 2.0]
+  enforce_dhi_le_ghi: true
+  min_valid_hours_per_day: 1
+
+qc:
+  # BSRN / Long & Shi (2006), "An Automated Quality Assessment and Control
+  # Algorithm for Surface Radiation Measurements".
+  #
+  # Grenzwert = a * E0n * mu0**1.2 + b   mit
+  #   E0n = 1361 W/m2 * (1 + 0.033*cos(2 pi doy/365))   Sonnenkonstante, Abstand
+  #   mu0 = cos(Zenitwinkel) = toa / E0n                aus dem Cache, gratis
+  #
+  # Ersetzt die frueheren max_clearsky_index: 1.2. Die stammten aus einer
+  # Nebenbemerkung in PROMPT_imputation.md, waren nie nachgemessen und haben
+  # gegen ERA5 statt gegen die Astronomie geprueft - damit war ERA5s
+  # Clear-Sky-Unsicherheit (31 km, klimatologisches Aerosol) im Massstab.
+  # Nachgemessen ueber 1 097 776 Tagstunden:
+  #   physikalisch unmoeglich GHI :      0  (0.0000 %)
+  #   extrem selten GHI           :     52  (0.0047 %)
+  #   alte Regel > 1.2*ghi_clear  : 29 507  (2.6879 %)
+  # Von den 29 507 verworfenen Stunden waren 52 tatsaechlich auffaellig.
+  ghi_physical_max: [1.5, 100.0]      # a, b -> Sensordefekt
+  ghi_extremely_rare: [1.2, 50.0]     # a, b -> ungueltig fuers Ziel
+  dhi_physical_max: [0.95, 50.0]
+  dhi_extremely_rare: [0.75, 30.0]
+  solar_constant: 1361.0
+
+record_window:
+  # Je Station nur der Zeitraum zwischen erster und letzter Messung. Alles
+  # davor/danach ist kein Ziel - die Station existierte noch nicht bzw. war
+  # stillgelegt, dort gibt es nichts zu imputieren.
+  # Nachgemessen: 42 Randbloecke = 202 486 Stunden (80 % alles Fehlenden)
+  # gegen 1043 echte innere Luecken = 49 054 Stunden.
+  enabled: true
+
+gaps:
+  # Maskierungs-Curriculum. Einzelne Stunden zu maskieren traefe nur 0.4 % der
+  # fehlenden Stunden; die Laengenverteilung der ECHTEN inneren Luecken ist
+  # (Anteil der Bloecke): 1h 20.4 %, 2-3h 18.9 %, 4-6h 11.4 %, 7-12h 10.8 %,
+  # 13-24h 14.9 %, 25-72h 16.9 %, 73-168h 5.0 %, >168h 1.7 %. Median 6 h.
+  # Diese Verteilung ist auf dem STUNDENRASTER gemessen (data/plan.md WP1);
+  # sie bleibt die Referenz fuer resolution: 1h.
+  mask_span_from_empirical: true
+  empirical_gap_csv: data/gap_length_distribution.csv
+  # Analog fuer resolution: 30min, NEU auf dem Halbstundenraster gemessen statt
+  # aus der stuendlichen Datei umgerechnet (docs/auftrag_windows_30min.md
+  # Aufgabe A): ein halbstuendiger Ausfall erzeugte bei stuendlicher Mittelung
+  # keine Luecke, auf 30 min tut er das. Spalte laenge_schritte statt laenge_h.
+  empirical_gap_csv_30min: data/gap_length_distribution_30min.csv
+  # Physikalische Dauer in STUNDEN (docs/auftrag_windows_30min.md Aufgabe B1:
+  # config.yaml bleibt in Stunden, der Code rechnet in Schritten ueber
+  # config.steps_per_hour()). ACHTUNG, bindet derzeit NICHT: wirksam ist
+  # min(max_mask_span_hours, window_len_hours), bei window_len_hours 48 also
+  # 48 h. Dieser Wert greift erst ab window_len_hours >= 169.
+  # Seit 2026-08-18 wird GEKLIPPT statt gefiltert: Bloecke laenger als die
+  # Schranke gehen als L = Schranke ein, statt aus der Verteilung zu fallen.
+  # Vorher fielen bei window_len 48 189 der 1043 Bloecke weg (18.1 % der
+  # Faelle, ~78 % der Ausfallstunden) und das Modell sah nie ein voll
+  # maskiertes Fenster. Lange Luecken werden im Einsatz gekachelt; die inneren
+  # Fenster sind voll maskiert und leben von ERA5 + Nachbarn.
+  max_mask_span_hours: 168
+  # Optionale Simulation gleichzeitiger Stationsausfaelle im TRAINING.
+  # Default 0: der Verfuegbarkeitskanal je Nachbar erledigt das Problem
+  # weitgehend, weil echte Nachbarluecken ohnehin in den Daten stecken.
+  # Nachgemessen ist die Gleichzeitigkeit ausserdem nicht monoton in der
+  # Lueckenlaenge (Anteil mit mind. 1 von 3 Nachbarn verfuegbar: 1-6 h 98.7 %,
+  # 7-24 h 70.5 %, 25-46 h 98.2 %, 47-168 h 54.2 %, 169-720 h 100 %,
+  # >720 h 99.8 %), ein pauschaler Wert waere also in beide Richtungen falsch.
+  # Wenn ueberhaupt, gehoert das als HPO-Parameter dazu - nicht als Konstante.
+  neighbour_cooccurrence: 0.0
+  # Bewertung IMMER nach Lueckenlaenge geschichtet - eine Gesamtzahl waere von
+  # den trivialen 1-h-Faellen dominiert. In STUNDEN, wie window_len_hours.
+  # Obergrenze ist window_len_hours (siehe windows: unten, aktuell 48 h);
+  # groessere Werte wuerden von min(L, T) still auf die Fensterlaenge
+  # gekappt (Korrektur docs/auftrag_runde4.md K8 - hier stand bis
+  # 2026-08-19 faelschlich "= 24"). Gelesen ueber
+  # solar_bc.windows.eval_strata_stunden(cfg), benutzt in scripts/hpo_tft.py,
+  # scripts/exp_tft_ablation.py, scripts/exp_gnn.py (docs/auftrag_runde3.md
+  # A6) - bei einer Aenderung von window_len_hours mitziehen.
+  # L = window_len_hours ist das KONTEXTFREIE Regime (Inneres einer
+  # gekachelten langen Luecke): kein eigener Messwert, nur ERA5 + Nachbarn.
+  # Dort ist Boosting der richtige Vergleich, nicht die kurzen Luecken.
+  eval_strata_hours: [1, 3, 6, 12, 24]
+
+grid:
+  # Nachbarschaft aus dem vollen ERA5-Gitter statt eines bilinear gemittelten
+  # Punktes. Begruendung: die Kennlinien-Messung (docs/status.md) zeigt, dass
+  # ERA5s Fehler falsch platzierte Bewoelkung ist, keine falsche Amplitude -
+  # punktweise ist diese Information nicht vorhanden.
+  cache: ${SOLAR_DATEN_WURZEL}/synthetic/era5_grid_cache
+  # HPO-Kategorie: klein anfangen, dann erweitern.
+  next_n_grid_points: 4               # 4 | 12 | 22
+  # Geodaetisch (pyproj, WGS84). Euklidisch in Grad oder Haversine ist auf
+  # 55 Grad Nord zu ungenau.
+  distance: geodesic
+  # k=4 geodaetisch ergibt NICHT das einschliessende Quadrat: nachgemessen nur
+  # 37 von 93 Stationen (55 ergeben 2x3, eine 1x4). Ursache ist die Anisotropie
+  # des Gitters in echter Distanz. Deshalb die 4 bilinearen Ecken erzwingen.
+  # REIHENFOLGE der ausgewaehlten Punkte - nicht, welche ausgewaehlt werden.
+  #
+  #   distance   nach Distanz aufsteigend (bisheriges Verhalten)
+  #   geometry   die vier einschliessenden Ecken zuerst, in fester
+  #              Himmelsrichtung NW, NO, SW, SO; der Rest nach Distanz
+  #
+  # Bei Distanzordnung ist `gitter0` an der einen Station die Suedwestecke und
+  # an der naechsten die Nordostecke - je nachdem, wo die Station in ihrer
+  # Zelle liegt. Derselbe Kanal bedeutet dann an jeder Station etwas anderes,
+  # und ein raeumlicher Gradient ist daraus nicht lernbar. Auf der Windseite
+  # ist die feste Ordnung seit 2026-09-01 gesetzt (wind/docs/daten.md 8.3.1);
+  # hier ist sie eine Option, damit der Unterschied gemessen statt angenommen
+  # wird.
+  #
+  # Wirkungslos bei next_n_grid_points < 4: dort ist gar kein vollstaendiges
+  # Quadrat ausgewaehlt, eine Himmelsrichtungsordnung waere nicht definiert.
+  grid_selection: bilinear_corners  # distance | bilinear_corners | geometry
+  # Der bilinear interpolierte Punkt bleibt als Feature erhalten - er ist die
+  # Baseline und darf nicht verloren gehen.
+  keep_bilinear_point: true
+  # Messungen benachbarter Stationen als zusaetzliche Kanaele (Wert +
+  # Verfuegbarkeit). Bezeichnung uebernommen aus forecasting_framework
+  # (hpo_tft_bc.py fuehrt next_n_stations dort ueber 0..8).
+  # Nachgemessen korreliert ghi_obs zwischen Stationen mit r=0.92 bei 25-50 km
+  # und faellt bis 150 km nur auf 0.86 - eine echte Messung 60 km entfernt ist
+  # so informativ wie ein ERA5-Gitterpunkt derselben Distanz, traegt aber
+  # Sub-Grid-Information, die ERA5 grundsaetzlich fehlt.
+  # Median-Abstand zum naechsten Nachbarn: 45.6 km, zum dritten: 68.9 km.
+  next_n_stations: 3                  # HPO-Kategorie 0 | 3 | 8
+
+features:
+  # Welche Kovariatenquellen in die Eingabematrix x einfliessen. Bis
+  # 2026-08-19 war das nur ein Konstruktorargument von FensterDatensatz, und
+  # alle vier Aufrufer (exp_tft_ablation.py, hpo_tft.py, exp_gnn.py,
+  # baselines.py) setzten "beide" hart - die Achse der Ablation liess sich
+  # also nicht ohne Codeaenderung umstellen
+  # (docs/auftrag_tft_quellen.md Aufgabe A).
+  #
+  #   era5  - nur die ERA5-Gitternachbarschaft (windows.NACHBAR_FEATURES je
+  #           Gitterpunkt, optional mit_kc)
+  #   cams  - nur die zehn cams_*-Spalten des Stationsframes
+  #           (windows.CAMS_FEATURES)
+  #   beide - beides (bisheriges Verhalten)
+  #
+  # Betrifft NUR x. referenz_cams UND referenz_era5 liegen unabhaengig davon
+  # immer beide vor (docs/auftrag_runde2.md Abschnitt 0.3) - der Skill wird
+  # in jeder Einstellung gegen beide Referenzen berichtet. Deshalb verlangt
+  # auch quellen: era5 einen Stationsframe mit CAMS-Spalten.
+  #
+  # ACHTUNG, die Kanalzahl n_vars aendert sich mit diesem Schluessel (bei
+  # k=4 / next_n_stations=3: era5 46, cams 24, beide 56). Ein Vergleich
+  # zweier Werte vergleicht deshalb nicht nur die Quellenwahl, sondern auch
+  # zwei verschieden grosse Modelle - dafuer gibt es die Kontrollvariante
+  # mit permutiertem ERA5 (FensterDatensatz(era5_permutiert=True)).
+  #
+  # Ungueltige Werte UND ein fehlender Schluessel scheitern laut
+  # (solar_bc.windows.quellen_aus_config), es gibt keinen stillen Rueckfall
+  # auf "beide": stille Rueckfaelle haben in diesem Projekt dreimal zu
+  # falschen Zahlen gefuehrt (docs/auftrag_tft_quellen.md Abschnitt 3).
+  # Entscheidung des Nutzers 2026-08-26 fuer die HPO v3: beide.
+  # Der fertige CAMS-Ring beantwortet NICHT, was ERA5 daneben
+  # beitraegt - docs/cams_ring.md Abschnitt 6 zeigt, dass der
+  # Raumkontext des Rings und der ERA5-Beitrag verschiedene Dinge
+  # sind. Die beiden sind also vermutlich additiv, und die HPO soll
+  # beides sehen.
+  quellen: beide            # era5 | cams | beide
+
+dynamic_covariates:
+  # Aus dem Solarcache. Dimensionslose Groessen bleiben unskaliert,
+  # der Rest wird pro Gitterpunkt standardisiert (docs/modell.md Abschnitt 5).
+  unscaled:  [k_c, f_dir, cloud_total, cloud_low, cloud_mid, cloud_high, albedo]
+  scaled:    [ghi, ghi_clear, toa, water_vapour, lw_cre]
+  # Aus era5_met. wind_features: false schaltet den ganzen Block ab (HPO-Kategorie).
+  wind_features: true
+  met_scaled: [temp_2m, pressure, dew_dep]
+
+static_covariates:
+  # HPO-Kategorie: station_embedding | topo | both
+  mode: both
+  topo: [elevation, slope, aspect_sin, aspect_cos, tpi5, tpi75, tdi, elev_std, z0]
+  station_embedding_dim: 16
+  clc_embedding_dim: 8
+  # CLC-Klassen mit weniger als so vielen Stationen werden zu OTHER
+  # zusammengefasst - sonst lernt das Embedding die Station auswendig.
+  clc_min_count: 3
+
+windows:
+  # Entschieden 2026-08-12: zentriertes Fenster, volle Attention.
+  # causal als HPO-Vergleich. docs/offene_punkte.md Abschnitt 6.
+  attention: bidirectional            # bidirectional | causal
+  # Gemessen (results/exp_context.csv): der Messkontext ist bei einer
+  # 24-h-Luecke exakt wertlos (0.8697 gegen 0.8697), der ERA5-Zeitkontext
+  # saettigt bei +/-12 h (+0.0068 von +0.0069). Alles darueber kostet
+  # quadratisch in der Attention und bringt nichts.
+  ctx_len: 12                         # Stunden je Seite; HPO [6, 12, 24]
+  # Feste Fensterlaenge fuers Batching, in STUNDEN. Die Umrechnung in
+  # Schritte passiert INNERHALB solar_bc.windows.FensterDatensatz
+  # (config.steps_per_hour), nicht bei den Aufrufern (docs/auftrag_runde2.md
+  # Abschnitt 0.1 - Korrektur gegenueber der ersten Fassung, wo kein
+  # Aufrufer die Umrechnung tatsaechlich vorgenommen hat).
+  window_len_hours: 48
+  target_len: 24
+  # Fixes CET fuer Taggrenzen und die Zeit-Embeddings; Sommerzeit wuerde den
+  # festen 24-h-Tag zerreissen (uebernommen aus era5_bc).
+  timezone_offset_hours: 1
+
+model:
+  hidden: 128
+  nheads: 4
+  nblock: 4
+  dropout: 0.1
+  static_hidden: 32
+  static_dropout: 0.05
+  activation: GELU
+
+train:
+  loss: huber
+  huber_delta: 1.5                    # NICHT tunen: definiert die Objective-Skala
+  w_ghi: 1.0
+  w_dhi: 1.0                          # HPO: 0.5 .. 3.0
+  lr: 1.0e-3
+  weight_decay: 0.0
+  batch_size: 128
+  max_epochs: 100
+  patience: 10
+  num_workers: 4
+
+cv:
+  # 3-fach, zufaellig ueber (Station, Tag)-Fenster - NICHT ueber disjunkte
+  # Stationsmengen. Sonst haette eine Validierungsstation kein gelerntes
+  # Station-Embedding. docs/validierung.md Abschnitt 1.
+  n_folds: 3
+  seed: 20260812
+  # ECHTES TESTSET, nachgezogen am 2026-09-03.
+  #
+  # Bis hierher hatte die Solarseite keines - anders als Wind, wo es seit dem
+  # 2026-08-21 steht (wind/config.yaml, gleiche Werte). Dieselbe Falte 0
+  # speiste damit das Abbruchkriterium, die HPO-Zielgroesse UND die
+  # berichteten Kennzahlen. Fuer den VERGLEICH zwischen Varianten ist das
+  # folgenlos, alle unterliegen demselben Protokoll; fuer eine ABSOLUTE
+  # Leistungsangabe im Paper ist es ein optimistischer Bias, der mit der Zahl
+  # der HPO-Trials waechst statt zu schrumpfen.
+  #
+  # Die Werte sind bewusst identisch zu Wind, damit eine Station in beiden
+  # Projekten dieselben Testtage hat und die beiden Kapitel des Papers auf
+  # derselben Aufteilung stehen.
+  #
+  # ACHTUNG BEIM VERGLEICHEN: alle Solarzahlen, die VOR diesem Datum
+  # entstanden sind - die ganze HPO, der Abschlusslauf ueber alle Fenster mit
+  # Skill 0.3327 -, kennen dieses Testset nicht und haben auf 15 % mehr
+  # Zielstunden trainiert. Sie sind mit den neuen Zahlen NICHT direkt
+  # vergleichbar.
+  test_fraction: 0.15
+  # MUSS von seed verschieden sein, sonst waere das Testset eine Funktion der
+  # Faltenzuordnung und laege systematisch in einer Falte.
+  test_seed: 20260821
+  # Zusaetzliche Diagnose, laeuft einmalig ausserhalb der HPO.
+  leave_stations_out: true
+  leave_stations_out_n: 20
+
+evaluation:
+  # Baseline zum Schlagen: Median ueber 93 Stationen, Tagstunden.
+  # GHI R2 0.846 / RMSE 91.8 - DHI R2 0.638 / RMSE 57.6  (data/baseline_93.csv)
+  baseline_csv: ${SOLAR_REPO}/data/baseline_93.csv
+  quantiles: [0.05, 0.25, 0.5, 0.75, 0.95]
+
+hpo:
+  study_name: solar_bc_transformer_v1
+  n_trials: 120
+  n_gpus: 4

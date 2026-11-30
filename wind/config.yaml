@@ -1,0 +1,252 @@
+# Konfiguration des Imputationsmodells fuer DWD-Windgeschwindigkeit aus ERA5.
+# Erlaeuterungen: wind/docs/ - insbesondere daten.md, literatur.md, plan.md.
+#
+# Vorlage ist ../config.yaml (Solar). Jede Abweichung ist unten kommentiert.
+
+paths:
+  # ${WIND_DATEN_WURZEL} ist /mnt/lambda1/nvme1 auf L2 und WS (NFS) und
+  # /mnt/nvme1 auf L1 (dort liegt der Bestand lokal). Aufgeloest in
+  # wind_bc/config.py; nur auf L1 muss die Variable gesetzt werden.
+  # ${WIND_REPO} ist das Repoverzeichnis, ${WIND_HOME} das Heimatverzeichnis.
+
+  # Quellen (lesend)
+  obs_wind:         ${WIND_DATEN_WURZEL}/synthetic/raw/wind          # 10 min, 205 Stationen
+  era5_met:         ${WIND_DATEN_WURZEL}/synthetic/era5_met_cache    # 1 h, 204, nearest grid point
+  # Gitternachbarschaft je Station, seit 2026-09-01 (wind/docs/daten.md 1.1).
+  # Gebaut von ingest/build_wind_grid_cache.py aus public.era5_wind_grid.
+  era5_gitter_cache: ${WIND_DATEN_WURZEL}/synthetic/era5_wind_gitter_cache
+  topo_features:    ${WIND_HOME}/Work/synthetic_re_data_generation/data/round2_gate5/topo_features.csv
+  stations_list:    ${WIND_HOME}/Work/NWP/DWD/data/stations_list.csv
+
+  # Zwischenstaende (schreibend) - gross, deshalb nicht im Projektverzeichnis
+  processed:        ${WIND_DATEN_WURZEL}/synthetic/wind_bc/processed
+  norm_stats:       ${WIND_REPO}/wind/data/norm_stats.json
+  results:          ${WIND_REPO}/wind/results
+  checkpoints:      ${WIND_REPO}/wind/checkpoints
+
+  # Trial-Artefakte der HPO. AUF DEN GETEILTEN SPEICHER, nicht ins Repo:
+  # v2 laeuft auf drei Hosts, und bei v1 lagen die 112 Trial-Verzeichnisse
+  # unauffindbar auf `ws`, weil jeder Worker lokal schrieb
+  # (wind/docs/hpo_bewertung.md 0). Alle drei Hosts sehen diesen Pfad.
+  hpo_artefakte:    ${WIND_DATEN_WURZEL}/synthetic/wind_bc/hpo
+
+# ABWEICHUNG zu Solar: dort 30min (kleinstes gemeinsames Vielfaches von
+# Messung 10 min und CAMS 15 min). Bei Wind gibt es keine sub-stuendliche
+# Quelle - ERA5 u10/v10 sind Stundenmomentanwerte. Ein 30min-Modell muesste
+# die Zwischenstruktur erfinden. 1h ist das native Raster.
+resolution: 1h
+
+period:
+  # Identisch zum Solarprojekt, damit beide dieselben Falten und dieselbe
+  # Stationsgeometrie benutzen. end ist ein KALENDERTAG; config.load_config
+  # addiert selbst 23 h -> Raster bis 2026-07-31 23:00, 26496 Stunden.
+  start: '2023-07-24'
+  end:   '2026-07-31'
+
+stations:
+  # Nur Stationen mit eigenen Messwerten UND Met-Cache. Das sind hier 204 von
+  # 205 - anders als bei Solar, wo 111 der 204 Stationen gar keine Messung
+  # haben. Einzige Ausnahme: 14138 (keine Koordinaten, kein Met-Cache).
+  require_observations: true
+  # 05839 (Emden) hat nur 5.6 % Abdeckung. Bleibt drin - dieselbe
+  # Entscheidung wie bei Solar fuer die Stationen unter 50 %.
+  min_coverage: null
+  exclude: []
+  # Metriken zusaetzlich nach Hoehenlage aufschluesseln. Bei Wind zwingend:
+  # 22 Gipfelstationen dominieren jede gepoolte Statistik (docs/daten.md 6).
+  elevation_bins: [0, 300, 700, 4000]
+
+observations:
+  # m/s direkt - KEINE Einheitenumrechnung, anders als bei Solar (J/cm2 je
+  # 10 min -> W/m2, Faktor 16.667).
+  unit_factor: 1.0
+  # ABWEICHUNG zu Solar (dort zwingend 'right'). ERA5 u10/v10 sind
+  # MOMENTANWERTE zur vollen Stunde, keine Akkumulationen - die
+  # Aggregationsrichtung verschiebt die Messung nur um eine halbe Stunde
+  # gegen einen Punktwert. Empirisch ueber 204 Stationen: left gewinnt bei
+  # 132, r 0.82410 gegen 0.82155. Ausserdem die Konvention des
+  # forecasting_framework, ohne die die dortige OLS-Baseline nicht
+  # vergleichbar waere. docs/daten.md 4.
+  resample_label: left
+  resample_closed: left
+  # Mindestzahl der 10-min-Werte in der Stunde, damit der Stundenmittelwert
+  # als gueltig gilt. 1 reproduziert die Baseline aus wp0_baseline.py exakt
+  # (dort ohne Schwelle gemittelt) - die Abnahme von WP1 haengt daran.
+  min_subhourly: 1
+
+target:
+  # ABWEICHUNG zu Solar: dort clearsky_index/k_d. Wind hat keine
+  # Clear-Sky-Referenz. Belegt sind drei Formen (docs/literatur.md 3.2):
+  #   absolut     ws_obs direkt                       (Long et al. 2025)
+  #   residual    ws_obs - mag10, per Skip addiert    (Dong et al. 2026)
+  #   faktor      ws_obs / mag10                      (Houndekindo & Ouarda 2025)
+  # Vorgabe residual: ueberall definiert, kein Calm-Guard noetig, und die
+  # Zielform der Arbeit, die unserer Aufgabe am naechsten kommt.
+  form: faktor                        # absolut | residual | faktor
+  # KEINE Tagmaske - Wind laeuft nachts weiter. Stattdessen:
+  # Plausibilitaetsgrenzen der MESSUNG (QC) und der VORHERSAGE (Guard).
+  qc_min: 0.0
+  qc_max: 60.0
+  guard: [0.0, 40.0]                   # wie utils/era5_imputation.py
+  # Calm-Regel, nur fuer form=faktor: unterhalb dieser ERA5-Geschwindigkeit
+  # geht der Nenner gegen 0 (Analogon zur Calm-Regel im Windpaper,
+  # era5_bc/README.md Abweichung 2).
+  min_era5_mag: 0.5
+  # Schwachwind-Schwelle fuer die RICHTUNG (nur mit_richtung): unterhalb ist
+  # die gemessene Richtung kaum bestimmt und faellt aus Ziel, Bewertung und
+  # Nachbar-Richtungskanaelen. Bewusst derselbe Wert wie die Calm-Regel.
+  min_ws_richtung: 0.5
+  factor_clip: [0.0, 8.0]
+
+features:
+  # Dynamische ERA5-Merkmale am Stationsgitterpunkt. Die ersten vier sind der
+  # Produktivstand des forecasting_framework (utils/era5_imputation.py
+  # ERA5_FEATURES), der Rest ist der in docs/daten.md 5 nachgemessene
+  # Zugewinn (+6 Skillpunkte in der OLS).
+  era5:
+    - mag10
+    - ratio_100_10
+    - friction_wind
+    - wind_gust_10m
+    - mag100
+    - u10_norm
+    - v10_norm
+    - u100_norm
+    - v100_norm
+    - gust_faktor
+    - temp_2m
+    - pressure
+    - dew_dep
+  # Merkmale, die je NACHBARSTATION mitgegeben werden. Sie ersetzen die
+  # Mehrfach-Gitterpunkte der Solarseite (next_n_grid_points): jede
+  # Nachbarstation bringt ihren EIGENEN naechsten ERA5-Gitterpunkt mit, das
+  # ist dieselbe raeumliche Information plus die dortige Messung.
+  nachbar_era5: [mag10]
+  # Merkmale je ERA5-GITTERZELLE (grid.next_n_grid_points). BEWUSST derselbe
+  # eine Kanal wie nachbar_era5: die offene Frage ist, ob die feine raeumliche
+  # Skala etwas traegt, die die Nachbarstationen nicht abdecken (Gitterecken
+  # ~16 km, naechste Station im Median 29.9 km). Mit dreizehn Merkmalen je
+  # Zelle waere der Vergleich konfundiert - man saehe den Unterschied zwischen
+  # 4 und 52 Kanaelen, nicht den zwischen zwei Geometrien.
+  gitter_era5: [mag10]
+
+windows:
+  # Wind ist staerker autokorreliert als Strahlung (kein Tagesgang, der jede
+  # Nacht auf null zurueckstellt). 48 h als Startwert wie bei Solar, die
+  # Fensterlaenge ist Ablationsachse (WP4).
+  window_len_hours: 48
+  # Festes CET fuer die Zeitmerkmale, wie in era5_bc - Sommerzeit wuerde den
+  # festen 24-h-Tag zerreissen.
+  timezone_offset_hours: 1
+
+grid:
+  # Zellen der ERA5-Gitternachbarschaft, die als ZUSAETZLICHE Kanaele
+  # dazukommen (wind_bc/gitter.py, seit 2026-09-01).
+  #
+  #   0  aus. Der Zustand bis 2026-09-01 und weiter die VORGABE - die
+  #      Wind-HPO und alle Abschlussmodelle sind ohne Gitter gerechnet, und
+  #      ob es traegt, ist nicht gemessen.
+  #   1  nur die eigene naechste Zelle. KONTROLLE, kein Gewinn: dieselben
+  #      Werte stehen ueber den Met-Cache schon in X.
+  #   4  das einschliessende Quadrat (bilineare Ecken erzwungen). Der Fall,
+  #      um den es geht.
+  #   2, 3 werden ABGEWIESEN - dort faesst die Auswahl die Station nicht ein
+  #      und die Spalten haetten je Station eine andere geometrische
+  #      Bedeutung (wind_bc/gitter.py, ordne_ecken).
+  #
+  # Die vier Ecken stehen in FESTER Himmelsrichtungsordnung als
+  # gitter_nw / gitter_no / gitter_sw / gitter_so - nicht nach Distanz.
+  # Nach Distanz waere gitter0 an der einen Station die Suedwestecke und an
+  # der naechsten die Nordostecke; derselbe Kanal haette an jeder Station eine
+  # andere Bedeutung und ein raeumlicher Gradient waere nicht lernbar.
+  #
+  # Der Schluessel hiess bis 2026-09-01 genauso, wurde aber von KEINEM Code
+  # gelesen - er war eine Beschreibung ("der Met-Cache hat einen Punkt"), kein
+  # Schalter. Jetzt ist er einer. Wer alte Konfigurationen liest: die 1 dort
+  # bedeutete "aus", nicht "eine Zelle zusaetzlich".
+  next_n_grid_points: 0
+  next_n_stations: 8
+
+cv:
+  # IDENTISCH zu ../config.yaml - dieselbe Faltenzuordnung wie Solar, damit
+  # Ergebnisse Station fuer Station vergleichbar sind. solar_bc/folds.py wird
+  # unveraendert importiert.
+  n_folds: 3
+  seed: 20260812
+  # ABWEICHUNG zu Solar (2026-08-21): ein echtes Testset.
+  # Ohne es speist dieselbe Falte 0 das Early Stopping, die HPO-Zielgroesse
+  # UND die berichteten Kennzahlen - ein optimistischer Bias, der mit 120
+  # HPO-Trials groesser wird statt kleiner. Der Anteil wird ueber einen vom
+  # Fold-Hash UNABHAENGIGEN zweiten Hash gezogen (wind_bc/folds.py), damit
+  # das Abspalten die Faltenzugehoerigkeit der uebrigen Zellen nicht
+  # umsortiert. Testzellen sind nie Trainings- und nie Validierungsziel,
+  # bleiben aber als KONTEXT sichtbar - wie die Falten, und wie GRIN/SPIN es
+  # halten.
+  test_fraction: 0.15
+  # MUSS von seed verschieden sein, sonst waere das Testset eine Funktion der
+  # Faltenzuordnung und laege systematisch in einer Falte.
+  test_seed: 20260821
+  leave_stations_out: true
+  leave_stations_out_n: 20
+
+gaps:
+  # Empirische Lueckenlaengenverteilung, gemessen von wind/scripts/
+  # wp0_baseline.py ueber 1862 echte Ausfallbloecke an 204 Stationen.
+  mask_span_from_empirical: true
+  empirical_gap_csv: data/gap_length_distribution.csv
+  # GEKLIPPT statt gefiltert, wie bei Solar seit 2026-08-18: Bloecke laenger
+  # als min(max_mask_span_hours, window_len) gehen als L = Schranke ein,
+  # statt aus der Verteilung zu fallen. 41 der 1862 Bloecke (2.2 %) sind
+  # laenger als 168 h und tragen 60 % aller Ausfallstunden.
+  max_mask_span_hours: 168
+  # Gleichzeitiger Nachbarausfall im TRAINING. 0 = aus, wie bei Solar; die
+  # echten Nachbarluecken stecken ohnehin in den Daten. Fuer Wind ist die
+  # Gleichzeitigkeit noch nicht nachgemessen (docs/daten.md 8.2).
+  neighbour_cooccurrence: 0.0
+  # Bewertungsschichten in Stunden. 1/6/24 wie bei Solar, plus 3/12/72 aus
+  # der Baselinetabelle, damit Modell und Baselines auf denselben Schichten
+  # liegen. 'voll' (= window_len) kommt im Auswertecode dazu.
+  eval_strata_hours: [1, 3, 6, 12, 24]
+
+static_covariates:
+  # Bei Solar ist Topographie ABGEWAEHLT (topo_und_id liegt unter dem
+  # Grundentwurf) und nur die Stations-ID bleibt. Fuer Wind ist das NICHT
+  # uebertragbar: Houndekindo & Ouarda finden die Rauhigkeitslaenge als
+  # wichtigste statische Kovariate. Ablationsachse in WP4.
+  topo: [elevation, slope, tpi5, tpi75, tdi, elev_std, z0,
+         aspect_sin, aspect_cos]
+
+training:
+  batch_size: 128
+  lr: 0.001
+  weight_decay: 0.0001
+  grad_clip: 1.0
+  max_epochs: 40
+  patience: 4
+  huber_delta: 1.0        # ABWEICHUNG zu Solar (50.0): dort W/m2, hier m/s.
+  w_rekon: 0.1
+  w_konsistenz: 0.0       # dhi<=ghi gibt es bei Wind nicht.
+
+hpo:
+  # Optuna, TPE-Sampler, Hyperband-Pruner, Study in derselben PostgreSQL wie
+  # die Solar-HPO und das Optuna-Dashboard des forecasting_framework
+  # ($OPTUNA_STORAGE). Suchraum: wind_bc/hpo.py, Treiber:
+  # wind/scripts/hpo_wind_tft.py.
+  #
+  # v2 (2026-08-24): 30 ABGESCHLOSSENE Trials statt der 120 von v1. Der
+  # Suchraum ist verengt (w_stark und w_rekon sind beantwortet, fuenf Achsen
+  # eingegrenzt), dafuer kostet jeder Trial ein Vielfaches: voller
+  # Fensterbestand statt 600 je Station, bis zu 200 Epochen statt 30, und
+  # KREUZVALIDIERT ueber alle drei Falten, also drei Modelle je Trial.
+  # v1 hatte seinen besten Wert bei Trial 63 und danach 41 Trials ohne
+  # Fortschritt - die Trialzahl war nie das Nadeloehr.
+  #
+  # ACHTUNG: geprunte Trials zaehlen NICHT mit. Bei vier Hyperband-Brackets
+  # schliessen rund 17 % der Trials ab, fuer 30 abgeschlossene laufen also
+  # etwa 176 insgesamt. Begruendung: wind/docs/hpo_bewertung.md.
+  n_trials: 30
+  # Schwelle fuer das Starkwind-Verlustgewicht w_stark. 10 m/s ist der Punkt,
+  # ab dem im Flachland die Quantilabbildung die Regressionen ueberholt
+  # (docs/daten.md 7) - dieselbe Grenze, an der das forecasting_framework den
+  # Rangfolgenwechsel gefunden hat.
+  stark_ab_ms: 10.0

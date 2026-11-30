@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.parquet
+*.pt
+*.db
+results/
